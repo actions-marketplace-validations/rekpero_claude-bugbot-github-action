@@ -2,6 +2,101 @@
 
 All notable changes to Claude BugBot GitHub Action will be documented in this file.
 
+## [1.0.14] - 2026-08-01
+
+### Added
+
+- **Multi-lens review pass** — A single scan of a diff only finds the class of bug that scan was looking for. `buildPrompt` now carries a `REVIEW LENSES` block instructing four sequential passes, each hunting a different defect class: (1) a direct scan of the changed lines with no extra context; (2) project rules — read the root `CLAUDE.md`/`AGENTS.md` and any in directories the diff touches, flagging a violation only when the file explicitly calls out that specific thing, with the rule quoted in the description; (3) code comments in and around the modified code, including untouched ones, since a comment often states the invariant or ordering requirement the change breaks; (4) git history, reading `git log`/`git blame` on the modified lines to catch a change that silently undoes an earlier bug fix. Adapted from the multi-agent `/code-review` command, which fans five reviewers out over separate perspectives — BugBot is one CLI invocation producing one JSON answer, so the perspectives become sequential passes.
+
+  The history lens is guarded: it checks `git rev-parse --is-shallow-repository` first and skips itself on a shallow clone rather than guessing from a single commit. `actions/checkout@v4` defaults to `fetch-depth: 1`, so this lens stays inert unless the user opts in — `example-workflow.yml` now carries a commented-out `fetch-depth: 0` for that.
+
+- **Confidence scoring with an 80-point reporting threshold** — Surviving candidates are now scored 0–100 against an explicit five-point rubric (0 = false positive or pre-existing; 25 = unverifiable; 50 = real but a nitpick; 75 = double-checked and hit in practice; 100 = certain and frequent), and anything below 80 is dropped silently — not downgraded to a lower severity, not mentioned as a minor note, not folded into the summary. This is the `/code-review` command's second-pass scoring filter collapsed into a self-check. Scores stay internal reasoning, so `jsonSchema`, `reformatToJson`, `parseResponse`, and every downstream comment formatter are unchanged.
+
+### Changed
+
+- **`DO NOT report` extended with a false-positive catalog** — Added the exclusions the `/code-review` command enumerates and this prompt previously left implicit: pre-existing issues and real issues on lines the PR didn't modify; anything a linter, typechecker, or compiler catches on its own (with an explicit instruction not to run or reason about build steps, since CI runs them separately); issues deliberately silenced by a lint-ignore or explanatory comment; behaviour changes that are clearly intentional or part of the PR's broader change; and pedantic nitpicks a senior engineer wouldn't raise.
+
+- **`IMPORTANT` lookup scope reconciled with the new lenses** — The instruction read "Only look up what is directly referenced by the changed lines", which directly contradicted the lenses telling Claude to read CLAUDE.md files, surrounding comments, and git history. It now reads "what the changed lines directly reference, plus what the REVIEW LENSES below explicitly call for", leaving the ban on broad codebase scanning intact. Contradictory instructions degrade behaviour on both sides of the contradiction, so this is a correctness fix rather than wording.
+
+---
+
+## [1.0.13] - 2026-08-01
+
+### Changed
+
+- **Analysis prompt now enforces a root-cause investigation before a bug is reported** — The prompt told Claude to verify findings against the codebase but not *how*, so a candidate that merely looked wrong could be reported after a single confirming glance. `buildPrompt` now carries a `METHOD` block adapting the four phases of systematic debugging to diff review: (1) trace a suspect value backward to where it originates rather than stopping at the line where it is consumed; (2) find an existing working use of the same function/API/pattern in the repo, read it in full, and account for every difference — no meaningful difference means drop the candidate; (3) state the failure mechanism explicitly and verify it against actual source (definition, type, caller, config), discarding it if verification doesn't confirm it, instead of downgrading it to a "potential" issue and reporting it anyway; (4) report only when specific inputs or state can be named that produce a specific wrong outcome, with that scenario written into the description and severity set from verified impact. A `RED FLAGS` list closes the loophole the previous wording left open — "probably wrong", "might break", "I'll flag it and let the author decide" now explicitly mean the investigation is unfinished. Two effects beyond fewer false positives: bugs anchor to the line that *causes* the failure rather than the line where it surfaces, and descriptions state a reproducible trigger instead of a suspicion.
+
+  The JSON contract is unchanged — `jsonSchema`, `reformatToJson`, and `parseResponse` are untouched, so the prose→JSON recovery pass and all downstream comment formatting continue to work as before.
+
+---
+
+## [1.0.12] - 2026-07-14
+
+### Fixed
+
+- **Analysis failed when Claude narrated its findings as prose instead of JSON** — Running as an agent with codebase access, Claude would frequently finish the review correctly (even identifying a real bug) but return a natural-language write-up rather than the required JSON object. `parseResponse` found no JSON to extract and threw `Could not extract JSON from Claude's response`; the retry loop then re-ran the *identical* tool-using prompt, which deterministically produced prose again, so all 3 attempts failed the same way and the completed review was discarded. Two-part fix: (1) a `JSON_ONLY_SYSTEM_PROMPT` is now appended via `--append-system-prompt` on the analysis call — a system-prompt contract is followed far more reliably than the same instruction buried at the end of a long agentic user turn; (2) when parsing still fails, a new `reformatToJson` helper makes a cheap single-turn call (`--max-turns 1`, fast `REFORMAT_MODEL`, no tool use) that repackages the prose write-up into the required schema, recovering the review instead of throwing it away. Only if that recovery also fails does the loop fall back to re-running the full analysis. Verified end-to-end against the exact prose from a failing production run — the rate-limiter regression it had described in prose was recovered as well-formed JSON.
+
+### Changed
+
+- **Single source of truth for the response schema** — The JSON schema block is now emitted by a shared `jsonSchema(hasOpenThreads)` helper used by both `buildPrompt` and `reformatToJson`, so the recovery pass always targets the identical shape the analysis was asked for.
+- **`analyze.mjs` is importable for testing** — `main()` now runs only when the file is executed directly (`node analyze.mjs`), guarded by an `import.meta.url` check, and the core functions are exported. Production invocation is unchanged.
+
+## [1.0.11] - 2026-05-07
+
+### Fixed
+
+- **HTTP 422 on review POST when multiple bugs share an anchor** — `POST /repos/{owner}/{repo}/pulls/{n}/reviews` rejects payloads with two inline comments at the same `(path, line, side)`. This collided easily because both fallback branches in `postReview` converge on a single anchor: bugs whose reported line falls outside the diff all anchor to `Math.min(...fileLines)`, and bugs whose file isn't in the diff at all anchor to the first file in the diff. With two or more such bugs in a single run, GitHub returned 422 and BugBot fell back to a plain PR comment, losing inline placement entirely. `postReview` now de-duplicates inline comments by `(path, line)` via a Map and merges duplicate bodies with a `---` separator, so multiple bugs at the same anchor produce one well-formed inline comment instead of a rejected payload.
+
+- **`parseDiff` misread `+++ b/` content as a file header** — A hunk content line that happens to start with `+++ b/` (e.g. someone adding a literal diff snippet to a doc or test fixture) was matched by the file-header check, polluting `currentFile` and dropping the rest of that hunk's lines from `validLines`. Added `inHunk` state tracking that only treats `+++ b/` as a header in the diff's header section (between `diff --git` and the first `@@`). Verified against three test cases including the tricky `++ b/example` content.
+
+- **`bug.severity.toUpperCase()` crash when Claude omitted severity** — A malformed bug entry from Claude (missing or non-string `severity`) crashed the action with a TypeError. Added a `normalizeBug` step that runs once after `parseResponse`, defaulting `severity` to `'unknown'`, coercing `bug.line` to an integer (handling string `"42"` and float `42.5`), and dropping non-object entries. Downstream code can now trust the shape.
+
+- **Brittle JSON merging in the >300-files fallback** — `fetchDiffViaFilesAPI` parsed `gh api --paginate`'s concatenated array output via `JSON.parse(raw.replace(/]\s*\[/g, ','))`, which corrupts data whenever any patch contains `]` adjacent to `[` (regex source code, JSON examples, etc.). Replaced with an explicit per-page loop using `?per_page=100&page=N`, eliminating the regex hack entirely.
+
+- **`#Lundefined` URL fragments in inline comments** — When a bug or its `additional_locations` entry was missing a line number, the generated GitHub link contained `#Lundefined`. Added a `lineFragment` helper that emits the fragment only when the line is a positive integer, and tightened `additional_locations` rendering to skip entries without a string `file`.
+
+- **Hidden `gh` API error bodies on failure** — `gh api` errors only print `gh: ... (HTTP 422)` to stderr; the structured response body that explains *why* the request was rejected was being swallowed by `execSync`'s error wrapping. `postReview`, `postFallbackComment`, and `fetchDiff` now use `spawnSync` so we can log the full stderr/stdout and the payload path on failure, making future review-API rejections debuggable from the Actions log alone.
+
+### Changed
+
+- **`bugId` → `bugIds` in open-thread tracking** — A merged inline comment carries multiple `<!-- bugbot-id:file:line -->` tags, so `fetchOpenBugThreads` now uses `matchAll` to collect every tag in a comment and exposes `bugIds: string[]` (one entry per merged bug) instead of a single `bugId`. The dedup set built in `main()` flattens these arrays, ensuring all bugs in a merged thread are correctly suppressed on subsequent runs. The Claude resolution prompt was rewritten to evaluate each `bugId` in a thread independently and resolve the thread only when *every* bug is fixed.
+
+- **`postReview` cleans up its temp dir on success only** — On failure the directory is intentionally retained and its path logged so the rejected payload can be inspected directly.
+
+---
+
+## [1.0.10] - 2026-04-04
+
+### Changed
+
+- **Full codebase available for targeted verification** — Claude now runs with its working directory set to `GITHUB_WORKSPACE` (the checked-out repo root) and is instructed to use its file-reading tools to verify findings against the actual source before reporting a bug. For example, if a function call in the diff looks wrong, Claude reads the file that defines it to confirm the signature. Lookups are explicitly scoped to things directly referenced by the changed lines — broad codebase scanning is prohibited. This reduces false positives caused by incomplete diff context (e.g. flagging a function as missing when it exists outside the diff).
+
+---
+
+## [1.0.9] - 2026-03-16
+
+### Changed
+
+- **`.github/` directory excluded from bug analysis** — Files under `.github/` (GitHub Actions workflows, configs, etc.) are now stripped from the diff before BugBot analyzes it. These are infrastructure files, not application code, and flagging bugs in them is noise. Exclusions are driven by a top-level `EXCLUDED_PATH_PREFIXES` list in `analyze.mjs` — add entries there to exclude additional directories as needed.
+
+---
+
+## [1.0.8] - 2026-03-15
+
+### Fixed
+
+- **Large diffs are no longer truncated to 200KB** — The 200KB truncation limit was added when the diff was passed inline in the prompt. Since the diff is now written to a temp file and Claude reads it via file I/O, the context-window concern no longer applies. Removed `MAX_DIFF_SIZE` and the truncation block so Claude always analyzes the full diff.
+
+---
+
+## [1.0.7] - 2026-03-15
+
+### Fixed
+
+- **Review threads beyond the first 100 are no longer silently missed** — `fetchOpenBugThreads` previously fetched review threads with `first: 100` and no pagination, so PRs with more than 100 threads would silently drop any threads past the first page. This caused BugBot to re-post comments it had already posted (failing deduplication) and miss threads it should have resolved. The query now uses cursor-based pagination (`after: $cursor` + `pageInfo { hasNextPage endCursor }`) and loops until all pages are fetched, accumulating threads across pages before filtering for open BugBot comments.
+
+---
+
 ## [1.0.6] - 2026-03-05
 
 ### Fixed
